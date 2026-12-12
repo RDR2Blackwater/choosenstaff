@@ -2,26 +2,37 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import {
   addMember,
+  createParty,
   deleteMember,
   exportBackup,
   getAppData,
   importBackup,
   recordHandover,
+  recordSettlement,
   reorderMembers,
   updateGroupName,
   updateMember,
+  updateParty,
 } from './db'
-import type { AppData, Member } from './db'
+import type { AppData, Member, PartyRecord } from './db'
+import PartiesPage from './PartiesPage'
 import './App.css'
 
-type View = 'dashboard' | 'members' | 'rotation' | 'settings'
+type View = 'dashboard' | 'parties' | 'finance' | 'rotation' | 'members' | 'settings'
 
 const navigation: { id: View; label: string; icon: string }[] = [
   { id: 'dashboard', label: '总览', icon: '⌂' },
+  { id: 'parties', label: '派对', icon: '✧' },
+  { id: 'finance', label: '财务', icon: '¥' },
   { id: 'rotation', label: '轮值', icon: '⟳' },
   { id: 'members', label: '成员', icon: '♙' },
   { id: 'settings', label: '设置', icon: '⚙' },
 ]
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>
+}
 
 function App() {
   const [data, setData] = useState<AppData | null>(null)
@@ -33,6 +44,9 @@ function App() {
   const [editingMemberId, setEditingMemberId] = useState<string | null>(null)
   const [groupName, setGroupName] = useState('')
   const [showMemberForm, setShowMemberForm] = useState(false)
+  const [updateAvailable, setUpdateAvailable] = useState(false)
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
+  const [online, setOnline] = useState(navigator.onLine)
   const fileInput = useRef<HTMLInputElement>(null)
 
   const refresh = async () => {
@@ -69,6 +83,26 @@ function App() {
     }
   }, [])
 
+  useEffect(() => {
+    const onUpdateAvailable = () => setUpdateAvailable(true)
+    const onOnline = () => setOnline(true)
+    const onOffline = () => setOnline(false)
+    const onInstallPrompt = (event: Event) => {
+      event.preventDefault()
+      setInstallPrompt(event as BeforeInstallPromptEvent)
+    }
+    window.addEventListener('chosen-staff-update-available', onUpdateAvailable)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('beforeinstallprompt', onInstallPrompt)
+    return () => {
+      window.removeEventListener('chosen-staff-update-available', onUpdateAvailable)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('beforeinstallprompt', onInstallPrompt)
+    }
+  }, [])
+
   const members = useMemo(
     () => [...(data?.members ?? [])].sort((a, b) => a.order - b.order),
     [data?.members],
@@ -81,18 +115,35 @@ function App() {
     )
     return members[(currentIndex + 1 + members.length) % members.length]
   }, [data?.group.currentHolderId, members])
+  const nextParty = useMemo(
+    () => [...(data?.parties ?? [])]
+      .filter((party) => party.status === 'planned')
+      .sort((a, b) => a.date.localeCompare(b.date))[0],
+    [data?.parties],
+  )
 
-  const runAction = async (action: () => Promise<void>, successMessage?: string) => {
+  const runAction = async <T,>(action: () => Promise<T>, successMessage?: string): Promise<T | undefined> => {
     setError('')
     setNotice('')
     try {
-      await action()
+      const result = await action()
       const refreshed = await refresh()
       if (refreshed && successMessage) setNotice(successMessage)
+      return result
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '操作未能完成，请重试。')
+      return undefined
     }
   }
+
+  const createPartyAction = (name: string, date: string) =>
+    runAction(() => createParty(name, date, members), '活动已创建。')
+
+  const savePartyAction = (party: PartyRecord, message?: string) =>
+    runAction(() => updateParty(party), message)
+
+  const recordTransferAction = (partyId: string, fromId: string, toId: string, amountCents: number) =>
+    runAction(() => recordSettlement(partyId, fromId, toId, amountCents), '转账已记录，结算余额已更新。')
 
   const submitMember = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -178,11 +229,12 @@ function App() {
     if (!file) return
     try {
       const text = await file.text()
-      const preview = JSON.parse(text) as { data?: { members?: unknown[] }; groupId?: string }
+      const preview = JSON.parse(text) as { data?: { members?: unknown[]; parties?: unknown[] }; groupId?: string }
       const count = preview.data?.members?.length ?? 0
+      const partyCount = preview.data?.parties?.length ?? 0
       if (
         !window.confirm(
-          `将从「${file.name}」恢复 ${count} 位成员及轮值记录。当前本地数据会被替换，是否继续？`,
+          `将从「${file.name}」恢复 ${count} 位成员、轮值记录和 ${partyCount} 场活动。当前本地数据会被替换，是否继续？`,
         )
       ) {
         return
@@ -234,7 +286,11 @@ function App() {
         <header className="topbar">
           <div className="breadcrumb"><span>冒险团</span><i>/</i><strong>{navigation.find((item) => item.id === view)?.label}</strong></div>
           <div className="topbar-right">
-            <span className="sync-state"><span className="sync-dot" /> 本地已保存</span>
+            <span className="sync-state"><span className={`sync-dot ${online ? '' : 'offline'}`} />{online ? '本地已保存' : '离线模式'}</span>
+            {installPrompt && <button className="install-button" onClick={() => {
+              void installPrompt.prompt()
+              void installPrompt.userChoice.finally(() => setInstallPrompt(null))
+            }} type="button">安装应用</button>}
             <span className="avatar">{holder?.name.slice(0, 1) ?? '✦'}</span>
           </div>
         </header>
@@ -242,15 +298,18 @@ function App() {
         <div className="page-content">
           {error && <div className="feedback error" role="alert">{error}<button onClick={() => setError('')} aria-label="关闭错误提示">×</button></div>}
           {notice && <div className="feedback success" role="status">{notice}<button onClick={() => setNotice('')} aria-label="关闭提示">×</button></div>}
+          {updateAvailable && <div className="feedback success" role="status">新版本已就绪。<button className="update-action" onClick={() => window.dispatchEvent(new Event('chosen-staff-apply-update'))} type="button">立即更新</button><button onClick={() => setUpdateAvailable(false)} aria-label="关闭更新提示" type="button">×</button></div>}
           {view === 'dashboard' && (
             <Dashboard
               groupName={data?.group.name ?? '我的冒险团'}
               members={members}
               holder={holder}
               nextHolder={nextHolder}
+              nextParty={nextParty}
               onHandover={handOver}
               onAddMember={() => { setEditingMemberId(null); setMemberName(''); setShowMemberForm(true); setView('members') }}
               onOpenRotation={() => setView('rotation')}
+              onOpenParties={() => setView('parties')}
             />
           )}
           {view === 'members' && (
@@ -281,6 +340,16 @@ function App() {
               handovers={data?.handovers ?? []}
               onHandover={handOver}
               onMove={changeOrder}
+            />
+          )}
+          {(view === 'parties' || view === 'finance') && (
+            <PartiesPage
+              section={view}
+              members={members}
+              parties={data?.parties ?? []}
+              onCreateParty={createPartyAction}
+              onSaveParty={savePartyAction}
+              onRecordTransfer={recordTransferAction}
             />
           )}
           {view === 'settings' && (
@@ -333,17 +402,21 @@ function Dashboard({
   members,
   holder,
   nextHolder,
+  nextParty,
   onHandover,
   onAddMember,
   onOpenRotation,
+  onOpenParties,
 }: {
   groupName: string
   members: Member[]
   holder?: Member
   nextHolder?: Member
+  nextParty?: PartyRecord
   onHandover: () => void
   onAddMember: () => void
   onOpenRotation: () => void
+  onOpenParties: () => void
 }) {
   return (
     <>
@@ -371,8 +444,8 @@ function Dashboard({
       <div className="dashboard-grid">
         <section className="panel upcoming-panel">
           <div className="panel-heading"><div><p className="eyebrow">UP NEXT</p><h3>下一场相聚</h3></div><span className="panel-symbol">◷</span></div>
-          <div className="empty-party"><div className="empty-emblem">✧</div><div><strong>旅程尚未安排</strong><p>派对创建与筹备功能将在后续版本开放。</p></div></div>
-          <div className="panel-footnote"><span className="tiny-star">✦</span> 当前版本专注于成员与轮值管理</div>
+          <div className="empty-party"><div className="empty-emblem">✧</div><div><strong>{nextParty?.name ?? '旅程尚未安排'}</strong><p>{nextParty ? `${nextParty.date} · ${nextParty.attendees.filter((attendee) => attendee.status === 'attended').length} 人实际出席` : '创建活动，管理报名、投票和共同开支。'}</p></div></div>
+          <div className="panel-footnote"><button className="text-button" onClick={onOpenParties} type="button">{nextParty ? '查看活动详情' : '创建一场活动'} →</button></div>
         </section>
         <section className="panel rotation-panel">
           <div className="panel-heading"><div><p className="eyebrow">THE CIRCLE</p><h3>轮值顺序</h3></div><button className="text-button" onClick={onOpenRotation} type="button">查看详情 <span>→</span></button></div>
@@ -540,10 +613,10 @@ function SettingsPage({
           <div className="table-heading"><div><p className="eyebrow">BACKUP & RESTORE</p><h3>备份与恢复</h3></div><span className="settings-symbol">⬡</span></div>
           <p className="settings-description">导出完整 JSON 备份，或从已有备份恢复。恢复会替换当前设备中的此冒险团数据。</p>
           <div className="backup-actions"><button className="button button-primary" onClick={onExport} type="button"><span>↓</span> 导出备份</button><button className="button button-outline" onClick={onImportClick} type="button"><span>↑</span> 导入备份</button><input accept="application/json,.json" hidden onChange={onImport} ref={fileInput} type="file" /></div>
-          <div className="backup-meta"><span>数据格式 v1</span><span>本地版本 #{version}</span><span>重复导入校验已开启</span></div>
+          <div className="backup-meta"><span>数据格式 v2（兼容 v1）</span><span>本地版本 #{version}</span><span>重复导入校验已开启</span></div>
         </section>
       </div>
-      <aside className="privacy-note"><span>✦</span><p><strong>关于数据与权限</strong><br />当前版本面向可信小团体。每台设备的数据独立保存，JSON 文件用于手动交接；本地应用不提供在线身份认证或防篡改能力。</p></aside>
+      <aside className="privacy-note"><span>✦</span><p><strong>关于数据与权限</strong><br />当前版本面向可信小团体。每台设备的数据独立保存，JSON 文件用于手动交接；本地应用不提供在线身份认证或防篡改能力。Authenticator 动态码认证与个人二维码将在接入可信服务端后实现。</p></aside>
     </>
   )
 }

@@ -7,7 +7,7 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       includeAssets: ['favicon.svg', 'staff.svg', 'staff-192.png', 'staff-512.png'],
       manifest: {
         name: '选定之杖 · THE CHOSEN STAFF',

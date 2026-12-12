@@ -6,7 +6,12 @@ import { registerSW } from 'virtual:pwa-register'
 import './index.css'
 import App from './App.tsx'
 
-registerSW({ immediate: true })
+const updateServiceWorker = registerSW({
+  immediate: true,
+  onNeedRefresh: () => window.dispatchEvent(new Event('chosen-staff-update-available')),
+})
+
+window.addEventListener('chosen-staff-apply-update', () => void updateServiceWorker(true))
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
