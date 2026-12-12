@@ -18,8 +18,8 @@ export const cloudConfigured = Boolean(supabaseUrl && supabaseAnonKey)
 const supabase = cloudConfigured
   ? createClient(supabaseUrl!, supabaseAnonKey!, {
       auth: {
-        autoRefreshToken: true,
-        persistSession: true,
+        autoRefreshToken: false,
+        persistSession: false,
         detectSessionInUrl: false,
       },
       realtime: { params: { eventsPerSecond: 5 } },
@@ -41,41 +41,6 @@ function parseSnapshot(value: unknown): SharedSnapshot {
     throw new Error('云端返回的数据格式无效；本机缓存未更改。')
   }
   return { data: value.data, revision: Number(value.revision) }
-}
-
-export async function ensureAnonymousSession(): Promise<void> {
-  const api = client()
-  const { data: current, error: sessionError } = await api.auth.getSession()
-  if (sessionError) throw sessionError
-  if (current.session) return
-  const { error } = await api.auth.signInAnonymously()
-  if (error) throw error
-}
-
-export async function getDisplayId(): Promise<string | null> {
-  const api = client()
-  const { data: profile, error } = await api
-    .from('profiles')
-    .select('display_id')
-    .maybeSingle()
-  if (error) throw error
-  return profile?.display_id ?? null
-}
-
-export async function claimDisplayId(displayId: string): Promise<string> {
-  const normalized = displayId.trim()
-  if (normalized.length < 1 || normalized.length > 32 || /[\s\p{C}]/u.test(normalized)) {
-    throw new Error('ID 需为 1–32 个字符，且不能包含空格或控制字符。')
-  }
-  const { data, error } = await client().rpc('claim_display_id', { p_display_id: normalized })
-  if (error) {
-    if (error.message.includes('display_id_taken')) {
-      throw new Error('这个 ID 已被其他设备注册。无密码模式无法找回或冒用已注册 ID。')
-    }
-    throw error
-  }
-  if (typeof data !== 'string' || data !== normalized) throw new Error('云端未能确认此 ID。')
-  return data
 }
 
 export async function loadSharedState(seedData: AppData): Promise<SharedSnapshot> {

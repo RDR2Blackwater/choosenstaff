@@ -344,7 +344,7 @@ function App({ displayId }: { displayId: string }) {
         </nav>
         <div className="sidebar-bottom">
           <div className="offline-indicator"><span /> 多人实时同步</div>
-          <p>SUPABASE CLOUD · AUTHENTICATED</p>
+          <p>SUPABASE CLOUD · PUBLIC ACCESS</p>
         </div>
       </aside>
 
