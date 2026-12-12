@@ -499,6 +499,50 @@ function isHandover(value: unknown): value is HandoverRecord {
     && typeof value.note === 'string'
 }
 
+export function isAppData(value: unknown): value is AppData {
+  if (!isRecord(value) || !isRecord(value.group)
+    || value.group.id !== groupKey
+    || typeof value.group.groupId !== 'string' || !value.group.groupId
+    || typeof value.group.name !== 'string' || !value.group.name.trim()
+    || (typeof value.group.currentHolderId !== 'string' && value.group.currentHolderId !== null)
+    || typeof value.group.createdAt !== 'string'
+    || !Number.isInteger(value.group.dataVersion) || Number(value.group.dataVersion) < 1
+    || (typeof value.group.lastSnapshotId !== 'string' && value.group.lastSnapshotId !== null)
+    || !Array.isArray(value.members) || !value.members.every(isMember)
+    || !Array.isArray(value.handovers) || !value.handovers.every(isHandover)
+    || !Array.isArray(value.parties) || !value.parties.every(isParty)) return false
+  const memberIds = new Set(value.members.map((member) => member.id))
+  const partyIds = new Set(value.parties.map((party) => party.id))
+  return memberIds.size === value.members.length
+    && partyIds.size === value.parties.length
+    && (!value.group.currentHolderId || memberIds.has(value.group.currentHolderId))
+}
+
+export async function replaceAppData(data: AppData): Promise<void> {
+  if (!isAppData(data)) throw new Error('云端数据结构无效；本机缓存未更改。')
+  await database.transaction(
+    'rw',
+    database.groups,
+    database.members,
+    database.handovers,
+    database.parties,
+    async () => {
+      await Promise.all([
+        database.groups.clear(),
+        database.members.clear(),
+        database.handovers.clear(),
+        database.parties.clear(),
+      ])
+      await Promise.all([
+        database.groups.put(data.group),
+        database.members.bulkAdd(data.members),
+        database.handovers.bulkAdd(data.handovers),
+        database.parties.bulkAdd(data.parties),
+      ])
+    },
+  )
+}
+
 function parseBackup(text: string): BackupFile {
   let parsed: unknown
   try {

@@ -13,10 +13,18 @@ import {
   updateGroupName,
   updateMember,
   updateParty,
+  replaceAppData,
 } from './db'
 import type { AppData, Member, PartyRecord } from './db'
+import {
+  loadSharedState,
+  saveSharedState,
+  subscribeToSharedState,
+  removeCloudChannel,
+} from './cloud'
 import PartiesPage from './PartiesPage'
 import './App.css'
+import './redesign.css'
 
 type View = 'dashboard' | 'parties' | 'finance' | 'rotation' | 'members' | 'settings'
 
@@ -34,7 +42,7 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>
 }
 
-function App() {
+function App({ displayId }: { displayId: string }) {
   const [data, setData] = useState<AppData | null>(null)
   const [view, setView] = useState<View>('dashboard')
   const [loading, setLoading] = useState(true)
@@ -48,38 +56,64 @@ function App() {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null)
   const [online, setOnline] = useState(navigator.onLine)
   const fileInput = useRef<HTMLInputElement>(null)
+  const cloudRevision = useRef(0)
+  const [syncStatus, setSyncStatus] = useState<'connecting' | 'connected' | 'offline'>('connecting')
 
-  const refresh = async () => {
-    try {
-      const current = await getAppData()
-      setData(current)
-      setGroupName(current.group.name)
-      setError('')
-      return true
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '读取本地数据失败。')
-      return false
-    } finally {
-      setLoading(false)
-    }
+  const applyCloudSnapshot = async (snapshot: { data: AppData; revision: number }) => {
+    if (snapshot.revision < cloudRevision.current) return
+    await replaceAppData(snapshot.data)
+    cloudRevision.current = snapshot.revision
+    setData(snapshot.data)
+    setGroupName(snapshot.data.group.name)
+    setError('')
   }
 
   useEffect(() => {
     let active = true
-    void getAppData()
-      .then((current) => {
+    let channel: ReturnType<typeof subscribeToSharedState> | undefined
+    const initialize = async () => {
+      const local = await getAppData()
+      try {
+        const snapshot = await loadSharedState(local)
         if (!active) return
-        setData(current)
-        setGroupName(current.group.name)
-      })
-      .catch((cause: unknown) => {
-        if (active) setError(cause instanceof Error ? cause.message : '读取本地数据失败。')
-      })
-      .finally(() => {
+        await applyCloudSnapshot(snapshot)
+        setSyncStatus('connecting')
+        channel = subscribeToSharedState(() => {
+          void getAppData()
+            .then((seed) => loadSharedState(seed))
+            .then(async (latest) => {
+              if (active && latest.revision > cloudRevision.current) await applyCloudSnapshot(latest)
+            })
+            .catch((cause: unknown) => {
+              if (active) setError(cause instanceof Error ? cause.message : '实时同步失败。')
+            })
+        }, setSyncStatus)
+      } catch (cause) {
+        if (active) {
+          setData(local)
+          setGroupName(local.group.name)
+          setSyncStatus('offline')
+          setError(cause instanceof Error
+            ? `云端连接失败；当前显示本机缓存（只读）。${cause.message}`
+            : '云端连接失败；当前显示本机缓存（只读）。')
+        }
+      } finally {
         if (active) setLoading(false)
-      })
+      }
+    }
+    void initialize().catch((cause: unknown) => {
+      if (active) {
+        setError(cause instanceof Error ? cause.message : '读取本机缓存失败。')
+        setLoading(false)
+      }
+    })
     return () => {
       active = false
+      if (channel) {
+        void removeCloudChannel(channel).catch((cause: unknown) => {
+          console.error('关闭 Supabase 实时频道失败。', cause)
+        })
+      }
     }
   }, [])
 
@@ -125,12 +159,30 @@ function App() {
   const runAction = async <T,>(action: () => Promise<T>, successMessage?: string): Promise<T | undefined> => {
     setError('')
     setNotice('')
+    if (!navigator.onLine || syncStatus === 'offline') {
+      setError('云端当前不可用。为避免产生无法合并的离线修改，请恢复连接后再编辑。')
+      return undefined
+    }
+    let previous: AppData | null = null
     try {
+      previous = await getAppData()
       const result = await action()
-      const refreshed = await refresh()
-      if (refreshed && successMessage) setNotice(successMessage)
+      const changed = await getAppData()
+      const saved = await saveSharedState(changed, cloudRevision.current)
+      await applyCloudSnapshot(saved)
+      setSyncStatus('connected')
+      if (successMessage) setNotice(successMessage)
       return result
     } catch (cause) {
+      try {
+        const latest = await loadSharedState(previous ?? await getAppData())
+        await applyCloudSnapshot(latest)
+      } catch {
+        if (previous) {
+          await replaceAppData(previous)
+          setData(previous)
+        }
+      }
       setError(cause instanceof Error ? cause.message : '操作未能完成，请重试。')
       return undefined
     }
@@ -206,8 +258,13 @@ function App() {
   const downloadBackup = async () => {
     setError('')
     setNotice('')
+    let previous: AppData | undefined
     try {
+      previous = await getAppData()
       const backup = await exportBackup()
+      const changed = await getAppData()
+      const saved = await saveSharedState(changed, cloudRevision.current)
+      await applyCloudSnapshot(saved)
       const blob = new Blob([JSON.stringify(backup, null, 2)], {
         type: 'application/json',
       })
@@ -217,8 +274,17 @@ function App() {
       link.download = `chosen-staff-${new Date().toISOString().slice(0, 10)}.json`
       link.click()
       URL.revokeObjectURL(url)
-      if (await refresh()) setNotice('备份文件已生成并下载。')
+      setNotice('备份文件已生成并下载。')
     } catch (cause) {
+      try {
+        const latest = await loadSharedState(await getAppData())
+        await applyCloudSnapshot(latest)
+      } catch {
+        if (previous) {
+          await replaceAppData(previous)
+          setData(previous)
+        }
+      }
       setError(cause instanceof Error ? cause.message : '备份导出失败。')
     }
   }
@@ -234,7 +300,7 @@ function App() {
       const partyCount = preview.data?.parties?.length ?? 0
       if (
         !window.confirm(
-          `将从「${file.name}」恢复 ${count} 位成员、轮值记录和 ${partyCount} 场活动。当前本地数据会被替换，是否继续？`,
+          `将从「${file.name}」恢复 ${count} 位成员、轮值记录和 ${partyCount} 场活动。共享数据将被替换，所有成员都会看到恢复结果。是否继续？`,
         )
       ) {
         return
@@ -277,16 +343,17 @@ function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="offline-indicator"><span /> 离线数据已就绪</div>
-          <p>数据仅保存在此设备</p>
+          <div className="offline-indicator"><span /> 多人实时同步</div>
+          <p>SUPABASE CLOUD · AUTHENTICATED</p>
         </div>
       </aside>
 
       <main className="main-content">
         <header className="topbar">
-          <div className="breadcrumb"><span>冒险团</span><i>/</i><strong>{navigation.find((item) => item.id === view)?.label}</strong></div>
+          <div className="breadcrumb"><span>CS / 01</span><i>—</i><strong>{navigation.find((item) => item.id === view)?.label}</strong></div>
           <div className="topbar-right">
-            <span className="sync-state"><span className={`sync-dot ${online ? '' : 'offline'}`} />{online ? '本地已保存' : '离线模式'}</span>
+            <span className="sync-state"><span className={`sync-dot ${online && syncStatus === 'connected' ? '' : 'offline'}`} />{!online ? '离线只读' : syncStatus === 'connected' ? '实时同步' : '连接中'}</span>
+            <span className="identity-chip">ID · {displayId}</span>
             {installPrompt && <button className="install-button" onClick={() => {
               void installPrompt.prompt()
               void installPrompt.userChoice.finally(() => setInstallPrompt(null))
@@ -365,7 +432,7 @@ function App() {
             />
           )}
         </div>
-        <footer className="page-footer"><span>✦</span> 一根权杖，一份责任。让每一场相聚都有迹可循。</footer>
+        <footer className="page-footer"><span>CS—01</span> 一根权杖，一份责任。让每一场相聚都有迹可循。<span> REALTIME · CLOUD LINK</span></footer>
       </main>
       <nav className="mobile-nav" aria-label="移动端主导航">
         {navigation.map((item) => (
