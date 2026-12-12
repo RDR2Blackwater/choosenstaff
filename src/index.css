@@ -1,0 +1,17 @@
+:root {
+  font-family: 'Noto Serif SC', 'Songti SC', 'Microsoft YaHei', serif;
+  color: #e9e1d1;
+  background: #151718;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+
+* { box-sizing: border-box; }
+body { min-width: 320px; min-height: 100vh; margin: 0; }
+button, input { font-family: inherit; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid #d5b87e; outline-offset: 3px; }
+::selection { color: #211e19; background: #d6bd89; }

@@ -1,0 +1,551 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
+import {
+  addMember,
+  deleteMember,
+  exportBackup,
+  getAppData,
+  importBackup,
+  recordHandover,
+  reorderMembers,
+  updateGroupName,
+  updateMember,
+} from './db'
+import type { AppData, Member } from './db'
+import './App.css'
+
+type View = 'dashboard' | 'members' | 'rotation' | 'settings'
+
+const navigation: { id: View; label: string; icon: string }[] = [
+  { id: 'dashboard', label: '总览', icon: '⌂' },
+  { id: 'rotation', label: '轮值', icon: '⟳' },
+  { id: 'members', label: '成员', icon: '♙' },
+  { id: 'settings', label: '设置', icon: '⚙' },
+]
+
+function App() {
+  const [data, setData] = useState<AppData | null>(null)
+  const [view, setView] = useState<View>('dashboard')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [memberName, setMemberName] = useState('')
+  const [editingMemberId, setEditingMemberId] = useState<string | null>(null)
+  const [groupName, setGroupName] = useState('')
+  const [showMemberForm, setShowMemberForm] = useState(false)
+  const fileInput = useRef<HTMLInputElement>(null)
+
+  const refresh = async () => {
+    try {
+      const current = await getAppData()
+      setData(current)
+      setGroupName(current.group.name)
+      setError('')
+      return true
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '读取本地数据失败。')
+      return false
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    let active = true
+    void getAppData()
+      .then((current) => {
+        if (!active) return
+        setData(current)
+        setGroupName(current.group.name)
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(cause instanceof Error ? cause.message : '读取本地数据失败。')
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const members = useMemo(
+    () => [...(data?.members ?? [])].sort((a, b) => a.order - b.order),
+    [data?.members],
+  )
+  const holder = members.find((member) => member.id === data?.group.currentHolderId)
+  const nextHolder = useMemo(() => {
+    if (members.length < 2) return undefined
+    const currentIndex = members.findIndex(
+      (member) => member.id === data?.group.currentHolderId,
+    )
+    return members[(currentIndex + 1 + members.length) % members.length]
+  }, [data?.group.currentHolderId, members])
+
+  const runAction = async (action: () => Promise<void>, successMessage?: string) => {
+    setError('')
+    setNotice('')
+    try {
+      await action()
+      const refreshed = await refresh()
+      if (refreshed && successMessage) setNotice(successMessage)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '操作未能完成，请重试。')
+    }
+  }
+
+  const submitMember = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const name = memberName.trim()
+    if (!name) return
+    const editing = members.find((member) => member.id === editingMemberId)
+    await runAction(
+      async () => {
+        if (editing) await updateMember({ ...editing, name })
+        else await addMember(name)
+      },
+      editing ? '成员资料已更新。' : '新成员已加入轮值名单。',
+    )
+    setMemberName('')
+    setEditingMemberId(null)
+    setShowMemberForm(false)
+  }
+
+  const editMember = (member: Member) => {
+    setEditingMemberId(member.id)
+    setMemberName(member.name)
+    setShowMemberForm(true)
+  }
+
+  const removeMember = (member: Member) => {
+    if (!window.confirm(`确定移除「${member.name}」吗？相关历史记录仍会保留。`)) return
+    void runAction(() => deleteMember(member.id), '成员已移除。')
+  }
+
+  const changeOrder = async (index: number, direction: -1 | 1) => {
+    const target = index + direction
+    if (target < 0 || target >= members.length) return
+    const reordered = [...members]
+    ;[reordered[index], reordered[target]] = [reordered[target], reordered[index]]
+    await runAction(
+      () => reorderMembers(reordered.map((member) => member.id)),
+      '轮值顺序已更新。',
+    )
+  }
+
+  const handOver = () => {
+    if (!nextHolder || !data) return
+    if (!window.confirm(`将权杖交给 ${nextHolder.name}？此操作会写入交接记录。`)) return
+    void runAction(
+      () => recordHandover(nextHolder.id),
+      `权杖已交接给 ${nextHolder.name}。`,
+    )
+  }
+
+  const saveGroup = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const name = groupName.trim()
+    if (!name) {
+      setError('群组名称不能为空。')
+      return
+    }
+    void runAction(() => updateGroupName(name), '群组名称已保存。')
+  }
+
+  const downloadBackup = async () => {
+    setError('')
+    setNotice('')
+    try {
+      const backup = await exportBackup()
+      const blob = new Blob([JSON.stringify(backup, null, 2)], {
+        type: 'application/json',
+      })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `chosen-staff-${new Date().toISOString().slice(0, 10)}.json`
+      link.click()
+      URL.revokeObjectURL(url)
+      if (await refresh()) setNotice('备份文件已生成并下载。')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '备份导出失败。')
+    }
+  }
+
+  const restoreBackup = async (event: FormEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file) return
+    try {
+      const text = await file.text()
+      const preview = JSON.parse(text) as { data?: { members?: unknown[] }; groupId?: string }
+      const count = preview.data?.members?.length ?? 0
+      if (
+        !window.confirm(
+          `将从「${file.name}」恢复 ${count} 位成员及轮值记录。当前本地数据会被替换，是否继续？`,
+        )
+      ) {
+        return
+      }
+      await runAction(() => importBackup(text), '数据恢复完成。')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法读取备份文件。')
+    }
+  }
+
+  if (loading && !data) {
+    return <main className="loading-screen"><span className="staff-mark">✦</span>正在唤醒权杖…</main>
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <a className="brand" href="#" onClick={() => setView('dashboard')}>
+          <span className="brand-mark">✦</span>
+          <span><strong>选定之杖</strong><small>THE CHOSEN STAFF</small></span>
+        </a>
+        <div className="group-switcher">
+          <span className="group-seal">✧</span>
+          <span className="group-copy"><small>当前冒险团</small><strong>{data?.group.name}</strong></span>
+          <span className="chevron">⌄</span>
+        </div>
+        <nav className="main-nav" aria-label="主导航">
+          <span className="nav-caption">营地</span>
+          {navigation.map((item) => (
+            <button
+              className={`nav-item ${view === item.id ? 'active' : ''}`}
+              key={item.id}
+              onClick={() => setView(item.id)}
+              type="button"
+            >
+              <span className="nav-icon">{item.icon}</span>
+              {item.label}
+              {view === item.id && <span className="nav-indicator" />}
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="offline-indicator"><span /> 离线数据已就绪</div>
+          <p>数据仅保存在此设备</p>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <header className="topbar">
+          <div className="breadcrumb"><span>冒险团</span><i>/</i><strong>{navigation.find((item) => item.id === view)?.label}</strong></div>
+          <div className="topbar-right">
+            <span className="sync-state"><span className="sync-dot" /> 本地已保存</span>
+            <span className="avatar">{holder?.name.slice(0, 1) ?? '✦'}</span>
+          </div>
+        </header>
+
+        <div className="page-content">
+          {error && <div className="feedback error" role="alert">{error}<button onClick={() => setError('')} aria-label="关闭错误提示">×</button></div>}
+          {notice && <div className="feedback success" role="status">{notice}<button onClick={() => setNotice('')} aria-label="关闭提示">×</button></div>}
+          {view === 'dashboard' && (
+            <Dashboard
+              groupName={data?.group.name ?? '我的冒险团'}
+              members={members}
+              holder={holder}
+              nextHolder={nextHolder}
+              onHandover={handOver}
+              onAddMember={() => { setEditingMemberId(null); setMemberName(''); setShowMemberForm(true); setView('members') }}
+              onOpenRotation={() => setView('rotation')}
+            />
+          )}
+          {view === 'members' && (
+            <MembersPage
+              members={members}
+              holderId={data?.group.currentHolderId ?? null}
+              showForm={showMemberForm}
+              memberName={memberName}
+              editingMemberId={editingMemberId}
+              onNameChange={setMemberName}
+              onSubmit={submitMember}
+              onEdit={editMember}
+              onRemove={removeMember}
+              onMove={changeOrder}
+              onToggleForm={() => {
+                setShowMemberForm((open) => !open)
+                setEditingMemberId(null)
+                setMemberName('')
+              }}
+              onCancelForm={() => { setShowMemberForm(false); setEditingMemberId(null); setMemberName('') }}
+            />
+          )}
+          {view === 'rotation' && (
+            <RotationPage
+              members={members}
+              holder={holder}
+              nextHolder={nextHolder}
+              handovers={data?.handovers ?? []}
+              onHandover={handOver}
+              onMove={changeOrder}
+            />
+          )}
+          {view === 'settings' && (
+            <SettingsPage
+              groupName={groupName}
+              onGroupNameChange={setGroupName}
+              onSaveGroup={saveGroup}
+              onExport={downloadBackup}
+              onImportClick={() => fileInput.current?.click()}
+              fileInput={fileInput}
+              onImport={restoreBackup}
+              version={data?.group.dataVersion ?? 1}
+            />
+          )}
+        </div>
+        <footer className="page-footer"><span>✦</span> 一根权杖，一份责任。让每一场相聚都有迹可循。</footer>
+      </main>
+      <nav className="mobile-nav" aria-label="移动端主导航">
+        {navigation.map((item) => (
+          <button
+            className={view === item.id ? 'active' : ''}
+            key={item.id}
+            onClick={() => setView(item.id)}
+            type="button"
+          >
+            <span>{item.icon}</span>{item.label}
+          </button>
+        ))}
+      </nav>
+    </div>
+  )
+}
+
+function PageHeading({ eyebrow, title, description, action }: {
+  eyebrow: string
+  title: string
+  description: string
+  action?: ReactNode
+}) {
+  return (
+    <div className="page-heading">
+      <div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p className="page-description">{description}</p></div>
+      {action}
+    </div>
+  )
+}
+
+function Dashboard({
+  groupName,
+  members,
+  holder,
+  nextHolder,
+  onHandover,
+  onAddMember,
+  onOpenRotation,
+}: {
+  groupName: string
+  members: Member[]
+  holder?: Member
+  nextHolder?: Member
+  onHandover: () => void
+  onAddMember: () => void
+  onOpenRotation: () => void
+}) {
+  return (
+    <>
+      <PageHeading eyebrow="营地总览 · DASHBOARD" title="欢迎回来，旅人" description={`这是 ${groupName} 的权杖记录。准备好开启下一段旅程了吗？`} />
+      <section className="hero-card">
+        <div className="hero-orbit orbit-one" /><div className="hero-orbit orbit-two" />
+        <div className="hero-copy">
+          <span className="hero-kicker"><span /> 当前轮值持有者</span>
+          <h2>{holder ? holder.name : '权杖尚未认主'}</h2>
+          <p>{holder ? '本轮由你统筹下一场相聚。' : '加入第一位成员，开启轮值。'}</p>
+          <button className="button button-gold" onClick={holder && nextHolder ? onHandover : onAddMember} type="button">
+            {holder && nextHolder ? '交接权杖' : holder ? '添加下一位成员' : '添加第一位成员'} <span>→</span>
+          </button>
+        </div>
+        <div className="hero-staff" aria-hidden="true"><div className="staff-glow" /><div className="staff-shaft" /><div className="staff-gem">✦</div><div className="staff-base" /></div>
+        <div className="hero-serial">CHAPTER 01 <span>✦</span> THE CIRCLE BEGINS</div>
+      </section>
+
+      <section className="stats-grid" aria-label="冒险团统计">
+        <article className="stat-card"><div className="stat-icon violet">♙</div><div><span>旅伴总数</span><strong>{members.length}<small> 位</small></strong></div><i className="stat-spark">✦</i></article>
+        <article className="stat-card"><div className="stat-icon gold">✦</div><div><span>当前持杖</span><strong className="stat-name">{holder?.name ?? '待认领'}</strong></div><i className="stat-spark">✧</i></article>
+        <article className="stat-card"><div className="stat-icon blue">⟳</div><div><span>下一位持杖者</span><strong className="stat-name">{nextHolder?.name ?? '等待成员加入'}</strong></div><i className="stat-spark">✦</i></article>
+      </section>
+
+      <div className="dashboard-grid">
+        <section className="panel upcoming-panel">
+          <div className="panel-heading"><div><p className="eyebrow">UP NEXT</p><h3>下一场相聚</h3></div><span className="panel-symbol">◷</span></div>
+          <div className="empty-party"><div className="empty-emblem">✧</div><div><strong>旅程尚未安排</strong><p>派对创建与筹备功能将在后续版本开放。</p></div></div>
+          <div className="panel-footnote"><span className="tiny-star">✦</span> 当前版本专注于成员与轮值管理</div>
+        </section>
+        <section className="panel rotation-panel">
+          <div className="panel-heading"><div><p className="eyebrow">THE CIRCLE</p><h3>轮值顺序</h3></div><button className="text-button" onClick={onOpenRotation} type="button">查看详情 <span>→</span></button></div>
+          {members.length ? (
+            <div className="mini-roster">
+              {members.slice(0, 4).map((member, index) => (
+                <div className={`roster-row ${member.id === holder?.id ? 'is-holder' : ''}`} key={member.id}>
+                  <span className="roster-number">{String(index + 1).padStart(2, '0')}</span>
+                  <span className="roster-avatar">{member.name.slice(0, 1)}</span>
+                  <strong>{member.name}</strong>
+                  {member.id === holder?.id ? <span className="holder-tag">持杖中</span> : <span className="roster-chevron">✧</span>}
+                </div>
+              ))}
+              {members.length > 4 && <p className="more-members">另有 {members.length - 4} 位旅伴</p>}
+            </div>
+          ) : (
+            <div className="roster-empty"><span>☼</span><p>还没有旅伴，加入成员后<br />轮值顺序将在这里展开。</p><button className="text-button" onClick={onAddMember} type="button">添加成员 →</button></div>
+          )}
+        </section>
+      </div>
+    </>
+  )
+}
+
+function MembersPage({
+  members,
+  holderId,
+  showForm,
+  memberName,
+  editingMemberId,
+  onNameChange,
+  onSubmit,
+  onEdit,
+  onRemove,
+  onMove,
+  onToggleForm,
+  onCancelForm,
+}: {
+  members: Member[]
+  holderId: string | null
+  showForm: boolean
+  memberName: string
+  editingMemberId: string | null
+  onNameChange: (value: string) => void
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void
+  onEdit: (member: Member) => void
+  onRemove: (member: Member) => void
+  onMove: (index: number, direction: -1 | 1) => void
+  onToggleForm: () => void
+  onCancelForm: () => void
+}) {
+  return (
+    <>
+      <PageHeading
+        eyebrow="冒险团 · MEMBERS"
+        title="旅伴名册"
+        description="管理成员身份与固定轮值顺序。每一位旅伴，都是冒险的一部分。"
+        action={<button className="button button-primary" onClick={onToggleForm} type="button"><span>＋</span> 添加成员</button>}
+      />
+      {showForm && (
+        <form className="member-form panel" onSubmit={onSubmit}>
+          <div><label htmlFor="member-name">{editingMemberId ? '编辑成员' : '新旅伴的名字'}</label><input autoFocus id="member-name" maxLength={40} onChange={(event) => onNameChange(event.target.value)} placeholder="输入成员名称" value={memberName} /></div>
+          <button className="button button-primary" type="submit">{editingMemberId ? '保存修改' : '加入名册'}</button>
+          <button className="button button-quiet" onClick={onCancelForm} type="button">取消</button>
+        </form>
+      )}
+      <section className="panel member-panel">
+        <div className="table-heading"><div><p className="eyebrow">ROSTER</p><h3>成员与轮值顺序</h3></div><span className="count-pill">{members.length} 位旅伴</span></div>
+        {members.length ? (
+          <div className="member-list">
+            {members.map((member, index) => (
+              <div className="member-row" key={member.id}>
+                <div className="order-controls"><span>{String(index + 1).padStart(2, '0')}</span><button aria-label={`将 ${member.name} 上移`} disabled={index === 0} onClick={() => onMove(index, -1)} type="button">⌃</button><button aria-label={`将 ${member.name} 下移`} disabled={index === members.length - 1} onClick={() => onMove(index, 1)} type="button">⌄</button></div>
+                <span className={`member-avatar avatar-${index % 5}`}>{member.name.slice(0, 1)}</span>
+                <div className="member-info"><strong>{member.name}</strong><span>加入于 {new Date(member.createdAt).toLocaleDateString('zh-CN')}</span></div>
+                {member.id === holderId && <span className="holder-tag">当前持杖者</span>}
+                <div className="row-actions"><button onClick={() => onEdit(member)} type="button">编辑</button><button className="danger-action" onClick={() => onRemove(member)} type="button">移除</button></div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="large-empty"><span className="empty-emblem">✧</span><strong>名册还是空的</strong><p>添加成员后，即可设置固定轮值并开始交接权杖。</p><button className="button button-primary" onClick={onToggleForm} type="button">添加第一位成员</button></div>
+        )}
+        <div className="list-note"><span>✦</span> 使用成员左侧的箭头调整固定轮值顺序。</div>
+      </section>
+    </>
+  )
+}
+
+function RotationPage({
+  members,
+  holder,
+  nextHolder,
+  handovers,
+  onHandover,
+  onMove,
+}: {
+  members: Member[]
+  holder?: Member
+  nextHolder?: Member
+  handovers: AppData['handovers']
+  onHandover: () => void
+  onMove: (index: number, direction: -1 | 1) => void
+}) {
+  return (
+    <>
+      <PageHeading eyebrow="权杖轮值 · ROTATION" title="权杖的旅程" description="固定顺序，循环交接。责任不会因缺席而自动跳过。" />
+      <section className="rotation-banner">
+        <div className="banner-rune">✦</div><div className="banner-copy"><span>此刻执杖</span><strong>{holder?.name ?? '尚未指定'}</strong><p>{nextHolder ? `下一轮将由 ${nextHolder.name} 接过权杖。` : holder ? '再加入一位成员即可完成交接。' : '至少需要一位成员来开启轮值。'}</p></div>
+        <button className="button button-gold" disabled={!nextHolder} onClick={onHandover} type="button">记录权杖交接 <span>→</span></button>
+      </section>
+      <div className="rotation-layout">
+        <section className="panel rotation-list-panel">
+          <div className="table-heading"><div><p className="eyebrow">FIXED ORDER</p><h3>固定轮值顺序</h3></div><span className="count-pill">{members.length} 位成员</span></div>
+          {members.length ? members.map((member, index) => (
+            <div className={`rotation-row ${member.id === holder?.id ? 'current' : ''}`} key={member.id}>
+              <span className="rotation-index">{String(index + 1).padStart(2, '0')}</span><span className="rotation-line" /><span className={`member-avatar avatar-${index % 5}`}>{member.name.slice(0, 1)}</span><div className="rotation-person"><strong>{member.name}</strong><span>{member.id === holder?.id ? '当前权杖持有者' : index === ((members.findIndex((entry) => entry.id === holder?.id) + 1) % members.length) ? '下一位持有者' : '轮值成员'}</span></div>{member.id === holder?.id && <span className="holder-tag">当前持杖</span>}<div className="row-actions compact-actions"><button aria-label={`将 ${member.name} 上移`} disabled={index === 0} onClick={() => onMove(index, -1)} type="button">↑</button><button aria-label={`将 ${member.name} 下移`} disabled={index === members.length - 1} onClick={() => onMove(index, 1)} type="button">↓</button></div>
+            </div>
+          )) : <div className="large-empty"><span className="empty-emblem">✧</span><strong>轮值尚未开始</strong><p>先在成员名册中加入旅伴。</p></div>}
+          <p className="rotation-rule"><span>✦</span> 轮值顺序固定循环。成员缺席时不自动跳过。</p>
+        </section>
+        <section className="panel history-panel">
+          <div className="table-heading"><div><p className="eyebrow">CHRONICLE</p><h3>交接编年</h3></div><span className="history-icon">⌁</span></div>
+          {handovers.length ? (
+            <div className="history-list">{handovers.map((handover) => (
+              <div className="history-entry" key={handover.id}><span className="history-dot" /><div><strong>{handover.fromName ?? '权杖初次认主'} <span>→</span> {handover.toName}</strong><p>{new Date(handover.createdAt).toLocaleString('zh-CN')}</p>{handover.note && <small>{handover.note}</small>}</div></div>
+            ))}</div>
+          ) : <div className="history-empty"><span>◷</span><strong>尚无交接记录</strong><p>完成首次交接后，历史会留存在这里。</p></div>}
+        </section>
+      </div>
+    </>
+  )
+}
+
+function SettingsPage({
+  groupName,
+  onGroupNameChange,
+  onSaveGroup,
+  onExport,
+  onImportClick,
+  fileInput,
+  onImport,
+  version,
+}: {
+  groupName: string
+  onGroupNameChange: (value: string) => void
+  onSaveGroup: (event: FormEvent<HTMLFormElement>) => void
+  onExport: () => void
+  onImportClick: () => void
+  fileInput: React.RefObject<HTMLInputElement | null>
+  onImport: (event: FormEvent<HTMLInputElement>) => void
+  version: number
+}) {
+  return (
+    <>
+      <PageHeading eyebrow="营地设置 · SETTINGS" title="营地与数据" description="管理冒险团资料，掌控属于你们的本地数据。" />
+      <div className="settings-layout">
+        <section className="panel settings-panel">
+          <div className="table-heading"><div><p className="eyebrow">GROUP PROFILE</p><h3>冒险团资料</h3></div><span className="settings-symbol">⌂</span></div>
+          <form className="settings-form" onSubmit={onSaveGroup}><label htmlFor="group-name">冒险团名称</label><div className="input-row"><input id="group-name" maxLength={60} onChange={(event) => onGroupNameChange(event.target.value)} value={groupName} /><button className="button button-primary" type="submit">保存</button></div></form>
+          <div className="settings-divider" />
+          <div className="storage-status"><span className="storage-icon">▣</span><div><strong>本地优先存储</strong><p>所有数据保存在此浏览器的 IndexedDB 中，不会上传到服务器。</p></div><span className="status-pill">离线可用</span></div>
+        </section>
+        <section className="panel settings-panel">
+          <div className="table-heading"><div><p className="eyebrow">BACKUP & RESTORE</p><h3>备份与恢复</h3></div><span className="settings-symbol">⬡</span></div>
+          <p className="settings-description">导出完整 JSON 备份，或从已有备份恢复。恢复会替换当前设备中的此冒险团数据。</p>
+          <div className="backup-actions"><button className="button button-primary" onClick={onExport} type="button"><span>↓</span> 导出备份</button><button className="button button-outline" onClick={onImportClick} type="button"><span>↑</span> 导入备份</button><input accept="application/json,.json" hidden onChange={onImport} ref={fileInput} type="file" /></div>
+          <div className="backup-meta"><span>数据格式 v1</span><span>本地版本 #{version}</span><span>重复导入校验已开启</span></div>
+        </section>
+      </div>
+      <aside className="privacy-note"><span>✦</span><p><strong>关于数据与权限</strong><br />当前版本面向可信小团体。每台设备的数据独立保存，JSON 文件用于手动交接；本地应用不提供在线身份认证或防篡改能力。</p></aside>
+    </>
+  )
+}
+
+export default App
