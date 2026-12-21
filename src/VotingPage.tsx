@@ -273,7 +273,22 @@ export default function VotingPage({
 
   useEffect(() => {
     let active = true
-    void refreshPolls()
+    loadingRef.current = true
+    void loadActivityPolls()
+      .then((next) => {
+        if (active) setPolls(next)
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(translateVotingError(cause))
+      })
+      .finally(() => {
+        loadingRef.current = false
+        if (active) setLoading(false)
+        if (active && pendingRefreshRef.current) {
+          pendingRefreshRef.current = false
+          void refreshPolls()
+        }
+      })
     const channel = subscribeToActivityPolls(() => {
       if (active) void refreshPolls()
     }, (status) => {
