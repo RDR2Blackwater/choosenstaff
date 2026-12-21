@@ -252,19 +252,22 @@ export default function VotingPage({
       return
     }
     loadingRef.current = true
+    let nextPreferred = preferredId
     try {
-      const next = await loadActivityPolls()
-      setPolls(next)
-      if (preferredId) setSelectedId(preferredId)
+      do {
+        pendingRefreshRef.current = false
+        const next = await loadActivityPolls()
+        setPolls(next)
+        if (nextPreferred) {
+          setSelectedId(nextPreferred)
+          nextPreferred = undefined
+        }
+      } while (pendingRefreshRef.current)
     } catch (cause: unknown) {
       setError(translateVotingError(cause))
     } finally {
       loadingRef.current = false
       setLoading(false)
-      if (pendingRefreshRef.current) {
-        pendingRefreshRef.current = false
-        void refreshPolls()
-      }
     }
   }, [])
 

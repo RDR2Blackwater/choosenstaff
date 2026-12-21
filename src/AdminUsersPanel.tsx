@@ -16,10 +16,9 @@ export default function AdminUsersPanel({
   const [notice, setNotice] = useState('')
 
   const loadProfiles = useCallback(async () => {
-    setLoading(true)
-    setError('')
     try {
       setProfiles(await listAllProfiles())
+      setError('')
     } catch (cause: unknown) {
       setError(translateAuthError(cause))
     } finally {
@@ -27,9 +26,31 @@ export default function AdminUsersPanel({
     }
   }, [])
 
-  useEffect(() => {
+  const handleRefresh = () => {
+    setLoading(true)
+    setError('')
     void loadProfiles()
-  }, [loadProfiles])
+  }
+
+  useEffect(() => {
+    let active = true
+    void listAllProfiles()
+      .then((rows) => {
+        if (!active) return
+        setProfiles(rows)
+        setError('')
+      })
+      .catch((cause: unknown) => {
+        if (!active) return
+        setError(translateAuthError(cause))
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   const changeRole = async (target: AuthProfile, nextRole: UserRole) => {
     const label = nextRole === 'admin' ? '管理员' : '普通成员'
@@ -58,7 +79,7 @@ export default function AdminUsersPanel({
           <p className="eyebrow">ROLE MANAGEMENT · ADMIN ONLY</p>
           <h3>账号与角色管理</h3>
         </div>
-        <button className="button button-outline" disabled={loading} onClick={() => void loadProfiles()} type="button">
+        <button className="button button-outline" disabled={loading} onClick={handleRefresh} type="button">
           刷新
         </button>
       </div>

@@ -676,6 +676,56 @@ function RotationPage({
   )
 }
 
+function DisplayNameForm({
+  initialName,
+  onProfileUpdated,
+  onError,
+  onSuccess,
+}: {
+  initialName: string
+  onProfileUpdated: (profile: AuthProfile) => void
+  onError: (message: string) => void
+  onSuccess: (message: string) => void
+}) {
+  const [displayNameDraft, setDisplayNameDraft] = useState(initialName)
+  const [savingProfile, setSavingProfile] = useState(false)
+
+  const saveDisplayName = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    onError('')
+    onSuccess('')
+    setSavingProfile(true)
+    try {
+      const updated = await updateMyDisplayName(displayNameDraft)
+      onProfileUpdated(updated)
+      onSuccess('显示昵称已更新。')
+    } catch (cause: unknown) {
+      onError(translateAuthError(cause))
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  return (
+    <form className="settings-form" onSubmit={(event) => void saveDisplayName(event)}>
+      <label htmlFor="profile-display-name">显示昵称</label>
+      <div className="input-row">
+        <input
+          disabled={savingProfile}
+          id="profile-display-name"
+          maxLength={32}
+          onChange={(event) => setDisplayNameDraft(event.target.value)}
+          required
+          value={displayNameDraft}
+        />
+        <button className="button button-primary" disabled={savingProfile} type="submit">
+          {savingProfile ? '保存中…' : '更新昵称'}
+        </button>
+      </div>
+    </form>
+  )
+}
+
 function SettingsPage({
   user,
   onProfileUpdated,
@@ -701,30 +751,8 @@ function SettingsPage({
   onImport: (event: FormEvent<HTMLInputElement>) => void
   version: number
 }) {
-  const [displayNameDraft, setDisplayNameDraft] = useState(user.displayName)
-  const [savingProfile, setSavingProfile] = useState(false)
   const [profileError, setProfileError] = useState('')
   const [profileNotice, setProfileNotice] = useState('')
-
-  useEffect(() => {
-    setDisplayNameDraft(user.displayName)
-  }, [user.displayName])
-
-  const saveDisplayName = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    setProfileError('')
-    setProfileNotice('')
-    setSavingProfile(true)
-    try {
-      const updated = await updateMyDisplayName(displayNameDraft)
-      onProfileUpdated(updated)
-      setProfileNotice('显示昵称已更新。')
-    } catch (cause: unknown) {
-      setProfileError(translateAuthError(cause))
-    } finally {
-      setSavingProfile(false)
-    }
-  }
 
   return (
     <>
@@ -755,22 +783,13 @@ function SettingsPage({
         </div>
         {profileError && <div className="feedback error" role="alert">{profileError}<button aria-label="关闭错误提示" onClick={() => setProfileError('')} type="button">×</button></div>}
         {profileNotice && <div className="feedback success" role="status">{profileNotice}<button aria-label="关闭提示" onClick={() => setProfileNotice('')} type="button">×</button></div>}
-        <form className="settings-form" onSubmit={(event) => void saveDisplayName(event)}>
-          <label htmlFor="profile-display-name">显示昵称</label>
-          <div className="input-row">
-            <input
-              disabled={savingProfile}
-              id="profile-display-name"
-              maxLength={32}
-              onChange={(event) => setDisplayNameDraft(event.target.value)}
-              required
-              value={displayNameDraft}
-            />
-            <button className="button button-primary" disabled={savingProfile} type="submit">
-              {savingProfile ? '保存中…' : '更新昵称'}
-            </button>
-          </div>
-        </form>
+        <DisplayNameForm
+          initialName={user.displayName}
+          key={user.displayName}
+          onError={setProfileError}
+          onProfileUpdated={onProfileUpdated}
+          onSuccess={setProfileNotice}
+        />
       </section>
       {user.role === 'admin' && (
         <AdminUsersPanel currentUser={user} onSelfRoleChanged={onProfileUpdated} />

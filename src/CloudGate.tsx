@@ -23,7 +23,7 @@ export default function CloudGate() {
   const [session, setSession] = useState<Session | null>(null)
   const [sessionReady, setSessionReady] = useState(!cloudConfigured)
   const [profile, setProfile] = useState<AuthProfile | null>(null)
-  const [profileError, setProfileError] = useState('')
+  const [profileErrorState, setProfileErrorState] = useState<{ userId: string; message: string } | null>(null)
   const [profileAttempt, setProfileAttempt] = useState(0)
 
   const [mode, setMode] = useState<AuthMode>('login')
@@ -59,6 +59,10 @@ export default function CloudGate() {
 
     const unsubscribe = subscribeAuthState((nextSession) => {
       setSession(nextSession)
+      if (!nextSession) {
+        setProfile(null)
+        setProfileErrorState(null)
+      }
       setSessionReady(true)
     })
 
@@ -71,21 +75,17 @@ export default function CloudGate() {
   const sessionUserId = session?.user.id ?? null
 
   useEffect(() => {
-    if (!cloudConfigured || !sessionUserId) {
-      setProfile(null)
-      setProfileError('')
-      return
-    }
+    if (!cloudConfigured || !sessionUserId) return
     let cancelled = false
-    setProfileError('')
     void fetchMyProfile(sessionUserId)
       .then((loaded) => {
         if (cancelled) return
         setProfile(loaded)
+        setProfileErrorState(null)
       })
       .catch((cause: unknown) => {
         if (cancelled) return
-        setProfileError(translateAuthError(cause))
+        setProfileErrorState({ userId: sessionUserId, message: translateAuthError(cause) })
       })
     return () => {
       cancelled = true
@@ -96,7 +96,7 @@ export default function CloudGate() {
     try {
       await signOutAccount()
       setProfile(null)
-      setProfileError('')
+      setProfileErrorState(null)
       setAuthError('')
       setPassword('')
       setConfirmPassword('')
@@ -124,6 +124,7 @@ export default function CloudGate() {
         ? await signInWithUsername(username, password)
         : await signUpWithUsername(username, password, displayName)
       setProfile(signedProfile)
+      setProfileErrorState(null)
       setPassword('')
       setConfirmPassword('')
     } catch (cause: unknown) {
@@ -148,21 +149,33 @@ export default function CloudGate() {
   }
 
   const activeProfile = profile && profile.userId === sessionUserId ? profile : null
+  const activeProfileError = profileErrorState && profileErrorState.userId === sessionUserId
+    ? profileErrorState.message
+    : ''
 
-  if (!sessionReady || (sessionUserId && !activeProfile && !profileError)) {
+  if (!sessionReady || (sessionUserId && !activeProfile && !activeProfileError)) {
     return <main className="loading-screen"><span className="staff-mark">✦</span>正在校验身份…</main>
   }
 
-  if (sessionUserId && profileError && !activeProfile) {
+  if (sessionUserId && activeProfileError && !activeProfile) {
     return (
       <main className="auth-screen">
         <section className="auth-panel">
           <div className="auth-mark">CS<span>—</span>01</div>
           <p className="eyebrow">PROFILE · SYNC ERROR</p>
           <h1>无法载入账号档案</h1>
-          <p className="auth-error" role="alert">{profileError}</p>
+          <p className="auth-error" role="alert">{activeProfileError}</p>
           <div className="auth-actions">
-            <button className="button button-primary" onClick={() => setProfileAttempt((n) => n + 1)} type="button">重试载入</button>
+            <button
+              className="button button-primary"
+              onClick={() => {
+                setProfileErrorState(null)
+                setProfileAttempt((n) => n + 1)
+              }}
+              type="button"
+            >
+              重试载入
+            </button>
             <button className="button button-outline" onClick={() => void handleSignOut()} type="button">退出登录</button>
           </div>
           <p className="auth-footnote">若为新部署项目，请确认已在 Supabase SQL Editor 执行最新的 schema.sql。</p>
